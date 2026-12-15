@@ -8,32 +8,70 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: release
+  cancel-in-progress: false
+
 jobs:
   release:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - uses: actions/setup-node@v4
         with:
           node-version: 24
           cache: npm
 
+      - name: Bump version
+        id: version
+        run: |
+          node --input-type=module <<'EOF'
+          import fs from 'fs';
+          import { execSync } from 'child_process';
+
+          const cmp = (a, b) => a[0] - b[0] || a[1] - b[1] || a[2] - b[2];
+          const parse = (s) => s.replace(/^v/, '').split('.').map(Number);
+
+          const latest = execSync('git tag --list "v*"', { encoding: 'utf8' })
+            .split(/\r?\n/)
+            .filter((t) => /^v\d+\.\d+\.\d+$/.test(t))
+            .map(parse)
+            .sort(cmp)
+            .at(-1);
+
+          const manifestPath = 'public/manifest.json';
+          const raw = fs.readFileSync(manifestPath, 'utf8');
+          const current = parse(JSON.parse(raw).version);
+          const next = (!latest || cmp(current, latest) > 0
+            ? current
+            : [latest[0], latest[1], latest[2] + 1]
+          ).join('.');
+
+          const updated = raw.replace(/("version"\s*:\s*)"[^"]*"/, `$1"${next}"`);
+          if (JSON.parse(updated).version !== next) throw new Error('Failed to update manifest version');
+          fs.writeFileSync(manifestPath, updated);
+          fs.appendFileSync(process.env.GITHUB_OUTPUT, `tag=v${next}\n`);
+          EOF
+
       - run: npm ci
       - run: npm run build
 
-      - name: Package and publish release
+      - name: Commit bumped manifest and publish release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.version.outputs.tag }}
         run: |
-          VERSION=$(jq -er .version public/manifest.json)
-          TAG="v${VERSION}"
-          ZIP="BetterFinder-${TAG}.zip"
-
-          (cd dist && zip -r "../${ZIP}" .)
-
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" "$ZIP" --clobber
-          else
-            gh release create "$TAG" "$ZIP" --title "$TAG" --generate-notes --target "$GITHUB_SHA"
+          if ! git diff --quiet public/manifest.json; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add public/manifest.json
+            git commit -m "chore: bump version to ${TAG} [skip ci]"
+            git push origin HEAD:master
           fi
+
+          ZIP="BetterFinder-${TAG}.zip"
+          (cd dist && zip -r "../${ZIP}" .)
+          gh release create "$TAG" "$ZIP" --title "$TAG" --generate-notes --target "$(git rev-parse HEAD)"
